@@ -2,8 +2,8 @@
 """
 SunStrong / mySunPower historical data downloader (headless, no emulator).
 
-  Auth : POST https://edp-api.edp.sunstrongmonitoring.com/v1/auth/okta/signin
-         {"username": ..., "password": ...}  ->  {access_token, refresh_token, id_token}
+  Auth : POST https://edp-api.edp.sunstrongmonitoring.com/v1/auth/cognito/signin
+         {"username": ..., "password": ..., "remember": "true"}  ->  {access_token, refresh_token, id_token}
   Data : POST https://edp-api-graphql.mysunstrong.com/graphql
          Authorization: Bearer <access_token>
 
@@ -167,9 +167,11 @@ def decode_jwt_claims(token: str) -> dict:
     """Decode a JWT payload WITHOUT verifying the signature (we only read claims)."""
     try:
         payload = token.split(".")[1]
-        return json.loads(_b64url_decode(payload))
-    except Exception as e:
-        raise RuntimeError(f"Could not decode token claims: {e}")
+        claims = json.loads(_b64url_decode(payload))
+        return claims if isinstance(claims, dict) else {}
+    except (AttributeError, IndexError, ValueError):
+        # An opaque access token can still be used with a party ID from the ID token.
+        return {}
 
 
 def iso_z(dt: datetime) -> str:
@@ -221,6 +223,7 @@ class SunStrong:
         self.refresh_token: str | None = None
         self.id_token: str | None = None
         self.claims: dict = {}
+        self._party_id: str | None = None
         self.verbose = verbose
 
     def log(self, *a):
@@ -230,45 +233,52 @@ class SunStrong:
     # -- auth --
     def login(self, username: str, password: str) -> None:
         r = self.s.post(
-            f"{AUTH_BASE}/auth/okta/signin",
-            json={"username": username, "password": password},
-            timeout=30,
+            f"{AUTH_BASE}/auth/cognito/signin",
+            json={"username": username.strip().lower(), "password": password, "remember": "true"},
+            timeout=30, allow_redirects=False,
         )
         if r.status_code != 200:
-            try:
-                body = r.json()
-            except Exception:
-                body = {"raw": r.text[:200]}
-            raise RuntimeError(f"Login failed ({r.status_code}): {body}")
+            raise RuntimeError(f"Login failed (HTTP {r.status_code})")
         data = r.json()
         self.access_token = data.get("access_token")
         self.refresh_token = data.get("refresh_token")
         self.id_token = data.get("id_token")
         if not self.access_token:
-            raise RuntimeError(f"Login response had no access_token. Keys: {list(data)}")
+            raise RuntimeError("Login response had no access_token")
+        # Use these claims only for site lookup. The server authorizes the request.
         self.claims = decode_jwt_claims(self.access_token)
-        self.log("Logged in. Token claims:", {k: self.claims.get(k) for k in
-                 ("partyId", "sub", "email", "exp") if k in self.claims})
+        self._party_id = None
+        for source in (data, self.claims, decode_jwt_claims(self.id_token or "")):
+            for key in ("partyId", "party_id", "custom:partyId", "custom:party_id"):
+                if source.get(key):
+                    self._party_id = source[key]
+                    return
+        raise RuntimeError("No party ID in login response or token claims")
 
     def try_refresh(self) -> bool:
         if not self.refresh_token:
             return False
-        r = self.s.post(f"{AUTH_BASE}/auth/okta/refresh",
-                        json={"refresh_token": self.refresh_token}, timeout=30)
-        if r.status_code == 200 and r.json().get("access_token"):
-            d = r.json()
-            self.access_token = d["access_token"]
-            self.refresh_token = d.get("refresh_token", self.refresh_token)
-            self.claims = decode_jwt_claims(self.access_token)
-            return True
-        return False
+        r = self.s.post(
+            f"{AUTH_BASE}/auth/cognito/refresh",
+            json={"refreshToken": self.refresh_token},
+            timeout=30, allow_redirects=False,
+        )
+        if r.status_code != 200:
+            return False
+        data = r.json()
+        if not data.get("access_token"):
+            return False
+        self.access_token = data["access_token"]
+        self.refresh_token = data.get("refresh_token") or self.refresh_token
+        self.id_token = data.get("id_token") or self.id_token
+        self.claims = decode_jwt_claims(self.access_token)
+        return True
 
     @property
     def party_id(self) -> str:
-        pid = self.claims.get("partyId") or self.claims.get("party_id")
-        if not pid:
-            raise RuntimeError(f"No partyId claim in token. Claims: {list(self.claims)}")
-        return pid
+        if not self._party_id:
+            raise RuntimeError("Log in before requesting a party ID")
+        return self._party_id
 
     # -- graphql --
     def gql(self, query: str, variables: dict, operation: str | None = None, _retry=True) -> dict:
@@ -277,7 +287,7 @@ class SunStrong:
         payload = {"query": query, "variables": variables}
         if operation:
             payload["operationName"] = operation
-        r = self.s.post(GRAPHQL_URL, json=payload, headers=headers, timeout=60)
+        r = self.s.post(GRAPHQL_URL, json=payload, headers=headers, timeout=60, allow_redirects=False)
         if r.status_code in (401, 403) and _retry and self.try_refresh():
             return self.gql(query, variables, operation, _retry=False)
         try:
